@@ -336,6 +336,14 @@ impl Client {
         };
 
         let mut report = Report::default();
+        // mirrors `ProbePlan::with_last_report`: an incremental plan probes HTTPS only to confirm
+        // relays that borrow their QAD host
+        #[cfg(not(wasm_browser))]
+        let incremental_plan = self
+            .reports
+            .last
+            .as_ref()
+            .is_some_and(|last| !last.relay_latency.is_empty());
 
         // Start the reportgen client to start any needed probes
         let (actor, mut probe_rx) = reportgen::Client::new(
@@ -433,6 +441,13 @@ impl Client {
         {
             let borrowing = self.borrowing_relays();
             report.relay_latency.drop_unconfirmed_qad(borrowing.iter());
+            if incremental_plan {
+                // without a QAD latency (UDP blocked), a confirmation alone must not rank the
+                // relay against others that this report did not probe
+                report
+                    .relay_latency
+                    .drop_https_without_qad(borrowing.iter());
+            }
         }
         self.add_report_history_and_set_preferred_relay(&mut report);
         debug!(
@@ -1411,6 +1426,60 @@ mod tests {
         drop(client);
         ep.wait_idle().await;
         server.shutdown().await?;
+        Ok(())
+    }
+
+    /// Where UDP is blocked no relay has a QAD latency. The HTTPS probe that confirms a
+    /// borrowing relay in incremental reports must not then rank it against relays that report
+    /// did not probe, or home would flip after every full report.
+    #[tokio::test(flavor = "multi_thread")]
+    #[traced_test]
+    async fn borrowed_qad_host_confirmation_does_not_rank_without_udp() -> Result<()> {
+        use iroh_relay::server;
+
+        let (backup_server, backup) = test_utils::relay().await;
+        let mut http_only_config = server::testing::server_config();
+        http_only_config.quic = None;
+        let http_only = server::Server::spawn(http_only_config)
+            .await
+            .expect("should serve relay");
+        let home_url = http_only.https_url().expect("serves https");
+        let home = borrowing(home_url.clone(), &backup)?;
+        let dial_only = RelayConfig::new(backup.url.clone(), None);
+        let (mut client, ep, _) = borrowed_qad_client(
+            RelayMap::from_iter([home, dial_only]),
+            false,
+            Default::default(),
+        )?;
+        let if_state = IfStateDetails::fake();
+
+        // a full report ranks both relays by HTTPS latency
+        let cancel = CancellationToken::new();
+        let full = client
+            .get_report(if_state.clone(), false, cancel.child_token())
+            .await;
+        cancel.cancel();
+        assert!(full.relay_latency.get(&home_url).is_some(), "{full:?}");
+        assert!(full.relay_latency.get(&backup.url).is_some(), "{full:?}");
+
+        // the next, incremental report probes only the borrowing relay and keeps nothing,
+        // as stock iroh's incremental report without UDP does
+        let cancel = CancellationToken::new();
+        let incremental = client
+            .get_report(if_state.clone(), false, cancel.child_token())
+            .await;
+        cancel.cancel();
+        assert!(
+            incremental.relay_latency.is_empty(),
+            "{:?}",
+            incremental.relay_latency
+        );
+        assert_eq!(incremental.preferred_relay, None);
+
+        drop(client);
+        ep.wait_idle().await;
+        http_only.shutdown().await?;
+        backup_server.shutdown().await?;
         Ok(())
     }
 

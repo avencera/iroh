@@ -225,6 +225,19 @@ impl RelayLatencies {
         }
     }
 
+    /// Drops the HTTPS latencies of the given relays unless they also have a QAD latency.
+    #[cfg(not(wasm_browser))]
+    pub(super) fn drop_https_without_qad<'a>(
+        &mut self,
+        relays: impl IntoIterator<Item = &'a RelayUrl>,
+    ) {
+        for url in relays {
+            if !self.ipv4.contains_key(url) && !self.ipv6.contains_key(url) {
+                self.https.remove(url);
+            }
+        }
+    }
+
     /// Returns the lowest latency across records.
     pub(super) fn get(&self, url: &RelayUrl) -> Option<Duration> {
         let mut list = Vec::with_capacity(3);
