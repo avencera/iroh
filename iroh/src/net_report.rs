@@ -957,7 +957,7 @@ async fn run_probe_v6(
 #[cfg(not(wasm_browser))]
 fn relay_tls_server_name(relay: &RelayConfig) -> Option<std::borrow::Cow<'_, str>> {
     // host_str() includes brackets around IPv6 literals.
-    match relay.url.host()? {
+    match relay.qad_host()? {
         url::Host::Domain(name) => Some(name.into()),
         url::Host::Ipv4(ip) => Some(ip.to_string().into()),
         url::Host::Ipv6(ip) => Some(ip.to_string().into()),
@@ -1165,6 +1165,77 @@ mod tests {
         ep.wait_idle().await;
         server.shutdown().await?;
 
+        Ok(())
+    }
+
+    /// A relay that cannot serve QAD itself borrows another server's QAD host: it stays the
+    /// home relay through incremental reports, which rank only relays with a QAD latency, and
+    /// the reports still carry the public address.
+    #[tokio::test(flavor = "multi_thread")]
+    #[traced_test]
+    async fn borrowed_qad_host_keeps_relay_home() -> Result<()> {
+        use iroh_relay::{QadHost, RelayQuicConfig};
+
+        let (server, qad_relay) = test_utils::relay().await;
+        let qad_port = qad_relay.quic.as_ref().expect("test relay runs QAD").port;
+        let qad_host: QadHost = qad_relay
+            .url
+            .host_str()
+            .expect("test relay has a host")
+            .parse()
+            .anyerr()?;
+        // the name cannot resolve, so any QAD latency for this entry comes from the borrowed host
+        let home_url: RelayUrl = "https://http-only-relay.invalid".parse().anyerr()?;
+        let home = RelayConfig::new(
+            home_url.clone(),
+            Some(RelayQuicConfig::new(qad_port).with_host(qad_host)),
+        );
+        // the QAD host's own relay stays in the map for dialing only
+        let dial_only = RelayConfig::new(qad_relay.url.clone(), None);
+        let relay_map = RelayMap::from_iter([home, dial_only]);
+
+        let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let SocketAddr::V4(local_v4) = ep.local_addr().anyerr()? else {
+            panic!("bound to IPv4");
+        };
+        let quic_addr_disc = QuicConfig {
+            ep: ep.clone(),
+            client_config: iroh_relay::tls::make_dangerous_client_config(),
+            ipv4: true,
+            ipv6: false,
+        };
+        let tls_config = CaTlsConfig::insecure_skip_verify()
+            .client_config(default_provider())
+            .expect("infallible");
+        let opts = Options::new(tls_config).quic_config(Some(quic_addr_disc));
+        let mut client = Client::new(DnsResolver::new(), relay_map, opts, Default::default());
+        let if_state = IfStateDetails::fake();
+
+        // round 0 is a full report, later rounds within five minutes are incremental
+        for round in 0..5 {
+            let cancel = CancellationToken::new();
+            let r = client
+                .get_report(if_state.clone(), false, cancel.child_token())
+                .await;
+            cancel.cancel();
+
+            assert_eq!(r.global_v4, Some(local_v4), "round {round}: public address");
+            assert_eq!(
+                r.relay_latency.get(&home_url).map(|_| ()),
+                Some(()),
+                "round {round}: borrowed QAD latency for the home relay"
+            );
+            assert_eq!(
+                r.preferred_relay.as_ref(),
+                Some(&home_url),
+                "round {round}: home relay, latencies {:?}",
+                r.relay_latency
+            );
+        }
+
+        drop(client);
+        ep.wait_idle().await;
+        server.shutdown().await?;
         Ok(())
     }
 
