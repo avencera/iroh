@@ -430,9 +430,10 @@ impl Client {
             }
         }
         #[cfg(not(wasm_browser))]
-        report
-            .relay_latency
-            .drop_unconfirmed_qad(self.borrowing_relays().iter());
+        {
+            let borrowing = self.borrowing_relays();
+            report.relay_latency.drop_unconfirmed_qad(borrowing.iter());
+        }
         self.add_report_history_and_set_preferred_relay(&mut report);
         debug!(
             ?report,
@@ -661,9 +662,15 @@ impl Client {
         reports
     }
 
-    /// Returns the relays that run QAD against a borrowed host.
+    /// Returns the relays that run QAD against a borrowed host and can be confirmed by HTTPS.
+    ///
+    /// With HTTPS probes off nothing can confirm such a relay, so its borrowed QAD latency
+    /// counts on its own rather than leaving the endpoint without a home relay.
     #[cfg(not(wasm_browser))]
     fn borrowing_relays(&self) -> Vec<RelayUrl> {
+        if !self.probes.contains(&Probe::Https) {
+            return Vec::new();
+        }
         self.relay_map
             .relays::<Vec<_>>()
             .into_iter()
@@ -1208,8 +1215,12 @@ mod tests {
     }
 
     /// Builds a net report client whose QUIC endpoint is bound to IPv4 loopback.
+    ///
+    /// Without `qad` the client runs no QAD probes, as on a network that blocks UDP.
     fn borrowed_qad_client(
         relay_map: RelayMap,
+        qad: bool,
+        config: NetReportConfig,
     ) -> Result<(Client, noq::Endpoint, std::net::SocketAddrV4)> {
         let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
         let SocketAddr::V4(local_v4) = ep.local_addr().anyerr()? else {
@@ -1224,7 +1235,9 @@ mod tests {
         let tls_config = CaTlsConfig::insecure_skip_verify()
             .client_config(default_provider())
             .expect("infallible");
-        let opts = Options::new(tls_config).quic_config(Some(quic_addr_disc));
+        let opts = Options::new(tls_config)
+            .quic_config(qad.then_some(quic_addr_disc))
+            .net_report_config(config);
         let client = Client::new(DnsResolver::new(), relay_map, opts, Default::default());
         Ok((client, ep, local_v4))
     }
@@ -1266,8 +1279,11 @@ mod tests {
         // the QAD host's own relay stays in the map for dialing only
         let backup_url = qad_relay.url.clone();
         let dial_only = RelayConfig::new(backup_url.clone(), None);
-        let (mut client, ep, local_v4) =
-            borrowed_qad_client(RelayMap::from_iter([home, dial_only]))?;
+        let (mut client, ep, local_v4) = borrowed_qad_client(
+            RelayMap::from_iter([home, dial_only]),
+            true,
+            Default::default(),
+        )?;
         let if_state = IfStateDetails::fake();
 
         // round 0 is a full report, where the dial-only relay's HTTPS latency may win; later
@@ -1333,8 +1349,11 @@ mod tests {
         let unreachable_url: RelayUrl = "https://http-only-relay.invalid".parse().anyerr()?;
         let unreachable = borrowing(unreachable_url.clone(), &qad_relay)?;
         let dial_only = RelayConfig::new(qad_relay.url.clone(), None);
-        let (mut client, ep, local_v4) =
-            borrowed_qad_client(RelayMap::from_iter([unreachable, dial_only]))?;
+        let (mut client, ep, local_v4) = borrowed_qad_client(
+            RelayMap::from_iter([unreachable, dial_only]),
+            true,
+            Default::default(),
+        )?;
         let if_state = IfStateDetails::fake();
 
         for round in 0..3 {
@@ -1355,6 +1374,38 @@ mod tests {
                 Some(&unreachable_url),
                 "round {round}"
             );
+        }
+
+        drop(client);
+        ep.wait_idle().await;
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// With HTTPS probes off nothing can confirm a relay that borrows its QAD host, so its
+    /// borrowed latency counts on its own and it still becomes home.
+    #[tokio::test(flavor = "multi_thread")]
+    #[traced_test]
+    async fn borrowed_qad_host_without_https_probes_still_finds_home() -> Result<()> {
+        let (server, qad_relay) = test_utils::relay().await;
+        let home_url: RelayUrl = "https://http-only-relay.invalid".parse().anyerr()?;
+        let home = borrowing(home_url.clone(), &qad_relay)?;
+        let (mut client, ep, local_v4) = borrowed_qad_client(
+            RelayMap::from_iter([home]),
+            true,
+            NetReportConfig::minimal(),
+        )?;
+        let if_state = IfStateDetails::fake();
+
+        for round in 0..3 {
+            let cancel = CancellationToken::new();
+            let r = client
+                .get_report(if_state.clone(), false, cancel.child_token())
+                .await;
+            cancel.cancel();
+
+            assert_eq!(r.global_v4, Some(local_v4), "round {round}: public address");
+            assert_eq!(r.preferred_relay.as_ref(), Some(&home_url), "round {round}");
         }
 
         drop(client);

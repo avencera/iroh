@@ -273,7 +273,7 @@ impl RelayConfig {
     /// Returns whether QUIC address discovery for this relay runs against another host.
     ///
     /// A borrowed QAD probe says nothing about whether the relay itself is up, so iroh counts
-    /// its latency only while the relay also answers HTTPS probes.
+    /// its latency only while the relay also answers HTTPS probes, when those are enabled.
     pub fn borrows_qad(&self) -> bool {
         self.quic.as_ref().is_some_and(|quic| quic.host.is_some())
     }
