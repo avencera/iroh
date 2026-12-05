@@ -1023,6 +1023,19 @@ mod tests {
             let relay = RelayConfig::from(url.parse::<RelayUrl>().unwrap());
             assert_eq!(relay_tls_server_name(&relay).as_deref(), Some(expected));
         }
+
+        // a borrowed QAD host is also the name its certificate is checked against
+        let borrowed = RelayConfig::new(
+            "https://relay.example.test".parse().unwrap(),
+            Some(
+                iroh_relay::RelayQuicConfig::default()
+                    .with_host("qad.example.test".parse().unwrap()),
+            ),
+        );
+        assert_eq!(
+            relay_tls_server_name(&borrowed).as_deref(),
+            Some("qad.example.test")
+        );
     }
 
     #[tokio::test]
