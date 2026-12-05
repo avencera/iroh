@@ -123,8 +123,20 @@ impl ProbePlan {
             return Self::initial(relay_map, protocols);
         }
 
-        // TODO: is this good?
-        Self::default()
+        // incremental reports otherwise run only QAD, which for a relay that borrows its QAD
+        // host never touches the relay, so check that the relay itself still answers
+        let mut plan = Self::default();
+        for relay in relay_map.relays::<Vec<_>>() {
+            if !relay.borrows_qad() {
+                continue;
+            }
+            let mut https_probes = ProbeSet::new(Probe::Https);
+            for attempt in 0u32..3 {
+                https_probes.push(DEFAULT_INITIAL_RETRANSMIT * attempt, relay.clone());
+            }
+            plan.add_if_enabled(protocols, https_probes);
+        }
+        plan
     }
 
     /// Returns an iterator over the [`ProbeSet`]s in this plan.
