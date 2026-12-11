@@ -123,8 +123,16 @@ impl ProbePlan {
             return Self::initial(relay_map, protocols);
         }
 
-        // incremental reports otherwise run only QAD, which for a relay that borrows its QAD
-        // host never touches the relay, so check that the relay itself still answers
+        Self::borrowed_qad_confirmations(relay_map, protocols)
+    }
+
+    /// Creates the incremental plan's HTTPS probes for relays that borrow their QAD host.
+    ///
+    /// Incremental reports otherwise run only QAD, which for such a relay never touches the
+    /// relay, so these check that the relay itself still answers. They only confirm: a
+    /// borrowing relay without a QAD latency is dropped from the report.
+    #[cfg(not(wasm_browser))]
+    fn borrowed_qad_confirmations(relay_map: &RelayMap, protocols: &BTreeSet<Probe>) -> Self {
         let mut plan = Self::default();
         for relay in relay_map.relays::<Vec<_>>() {
             if !relay.borrows_qad() {
@@ -137,6 +145,16 @@ impl ProbePlan {
             plan.add_if_enabled(protocols, https_probes);
         }
         plan
+    }
+
+    /// Browsers run no QAD, so no relay borrows a QAD host there and incremental plans stay
+    /// empty, as in stock iroh.
+    ///
+    /// Probing a borrowing relay here would rank it alone against relays the report did not
+    /// probe, and move home to it after every full report.
+    #[cfg(wasm_browser)]
+    fn borrowed_qad_confirmations(_relay_map: &RelayMap, _protocols: &BTreeSet<Probe>) -> Self {
+        Self::default()
     }
 
     /// Returns an iterator over the [`ProbeSet`]s in this plan.
