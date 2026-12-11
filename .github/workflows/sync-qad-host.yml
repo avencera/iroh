@@ -42,10 +42,11 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Detect target upstream tag and source patch branch
+      - name: Detect target upstream tag and sync state
         id: detect
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
@@ -64,19 +65,17 @@ jobs:
             exit 1
           fi
 
-          origin_base_branches="$(
+          origin_base_refs="$(
             git ls-remote --heads origin 'refs/heads/base-v1.*' \
-              | awk '{print $2}' \
-              | sed 's|^refs/heads/||' \
-              | { grep -E '^base-v1\.[0-9]+\.[0-9]+$' || true; }
+              | awk '{sub(/^refs\/heads\//, "", $2); print $2 " " $1}'
+          )"
+          origin_qad_refs="$(
+            git ls-remote --heads origin 'refs/heads/qad-host-v1.*' \
+              | awk '{sub(/^refs\/heads\//, "", $2); print $2 " " $1}'
           )"
 
-          origin_qad_branches="$(
-            git ls-remote --heads origin 'refs/heads/qad-host-v1.*' \
-              | awk '{print $2}' \
-              | sed 's|^refs/heads/||' \
-              | { grep -E '^qad-host-v1\.[0-9]+\.[0-9]+$' || true; }
-          )"
+          origin_base_branches="$(printf '%s\n' "$origin_base_refs" | awk '{print $1}' | { grep -E '^base-v1\.[0-9]+\.[0-9]+$' || true; })"
+          origin_qad_branches="$(printf '%s\n' "$origin_qad_refs" | awk '{print $1}' | { grep -E '^qad-host-v1\.[0-9]+\.[0-9]+$' || true; })"
 
           latest_source_tag="$(
             printf '%s\n' "$origin_qad_branches" \
@@ -101,11 +100,63 @@ jobs:
             target_tag="$(printf '%s\n' "$upstream_tags" | head -n1)"
           fi
 
-          if printf '%s\n' "$origin_base_branches" | grep -Fxq "base-${target_tag}" \
-            || printf '%s\n' "$origin_qad_branches" | grep -Fxq "qad-host-${target_tag}"; then
-            echo "Tag ${target_tag} is already present on origin (base-${target_tag} or qad-host-${target_tag}); nothing to do."
-            echo "needs_sync=false" >> "$GITHUB_OUTPUT"
+          has_base=false
+          has_qad=false
+          if printf '%s\n' "$origin_base_branches" | grep -Fxq "base-${target_tag}"; then
+            has_base=true
+          fi
+          if printf '%s\n' "$origin_qad_branches" | grep -Fxq "qad-host-${target_tag}"; then
+            has_qad=true
+          fi
+
+          if [ "$has_base" = "true" ] && [ "$has_qad" = "true" ]; then
+            existing_pr="$(
+              gh pr list \
+                --repo "$GITHUB_REPOSITORY" \
+                --base "base-${target_tag}" \
+                --head "qad-host-${target_tag}" \
+                --state all \
+                --limit 1 \
+                --json number,state,url \
+                --jq '.[0] | if . then "\(.number) (\(.state)): \(.url)" else "" end'
+            )"
+            if [ -n "$existing_pr" ]; then
+              echo "Tag ${target_tag} already has PR #${existing_pr}; nothing to do."
+              {
+                echo "sync_mode=none"
+                echo "target_tag=${target_tag}"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            ahead_by="$(
+              gh api "repos/${GITHUB_REPOSITORY}/compare/base-${target_tag}...qad-host-${target_tag}" \
+                --jq '.ahead_by'
+            )"
+            if [ "$ahead_by" -eq 0 ]; then
+              echo "Tag ${target_tag} branches already exist and base-${target_tag} contains qad-host-${target_tag}; nothing to do."
+              {
+                echo "sync_mode=none"
+                echo "target_tag=${target_tag}"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            base_sha="$(printf '%s\n' "$origin_base_refs" | awk -v b="base-${target_tag}" '$1 == b {print $2; exit}')"
+            head_sha="$(printf '%s\n' "$origin_qad_refs" | awk -v b="qad-host-${target_tag}" '$1 == b {print $2; exit}')"
+            echo "Branches base-${target_tag} and qad-host-${target_tag} already exist without a PR; resuming PR creation."
+            {
+              echo "sync_mode=open_pr_only"
+              echo "target_tag=${target_tag}"
+              echo "base_sha=${base_sha}"
+              echo "head_sha=${head_sha}"
+            } >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          if [ "$has_base" != "$has_qad" ]; then
+            echo "::error::Inconsistent remote state for ${target_tag}: base-${target_tag} exists=${has_base}, qad-host-${target_tag} exists=${has_qad}. Resolve manually."
+            exit 1
           fi
 
           if [ -z "$latest_source_tag" ]; then
@@ -118,7 +169,7 @@ jobs:
           echo "Source patch branch: ${source_branch} (base ${latest_source_tag})"
 
           {
-            echo "needs_sync=true"
+            echo "sync_mode=full"
             echo "target_tag=${target_tag}"
             echo "source_branch=${source_branch}"
             echo "source_tag=${latest_source_tag}"
@@ -126,7 +177,7 @@ jobs:
 
       - name: Cherry-pick borrowed-QAD patch onto target tag
         id: cherry_pick
-        if: steps.detect.outputs.needs_sync == 'true'
+        if: steps.detect.outputs.sync_mode == 'full'
         shell: bash
         env:
           TARGET_TAG: ${{ steps.detect.outputs.target_tag }}
@@ -212,7 +263,7 @@ jobs:
           fi
 
       - name: Install Rust toolchain
-        if: steps.detect.outputs.needs_sync == 'true' && steps.cherry_pick.outputs.status == 'ok'
+        if: steps.detect.outputs.sync_mode == 'full' && steps.cherry_pick.outputs.status == 'ok'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
@@ -221,7 +272,7 @@ jobs:
 
       - name: Verify rebased branch
         id: verify
-        if: steps.detect.outputs.needs_sync == 'true' && steps.cherry_pick.outputs.status == 'ok'
+        if: steps.detect.outputs.sync_mode == 'full' && steps.cherry_pick.outputs.status == 'ok'
         shell: bash
         env:
           TARGET_TAG: ${{ steps.detect.outputs.target_tag }}
@@ -272,37 +323,88 @@ jobs:
 
           echo "status=ok" >> "$GITHUB_OUTPUT"
 
-      - name: Push branches and open PR
-        if: steps.detect.outputs.needs_sync == 'true' && steps.cherry_pick.outputs.status == 'ok' && steps.verify.outputs.status == 'ok'
+      - name: Push branches
+        id: push
+        if: steps.detect.outputs.sync_mode == 'full' && steps.cherry_pick.outputs.status == 'ok' && steps.verify.outputs.status == 'ok'
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Upstream releases frequently touch .github/workflows/*, which GITHUB_TOKEN
+          # cannot push without the `workflows` permission. Configure a `SYNC_PAT`
+          # repository secret with contents, pull-requests, issues, and workflows write.
+          PUSH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
           TARGET_TAG: ${{ steps.detect.outputs.target_tag }}
-          SOURCE_BRANCH: ${{ steps.detect.outputs.source_branch }}
-          SOURCE_COMMIT: ${{ steps.cherry_pick.outputs.source_commit }}
-          TARGET_COMMIT: ${{ steps.cherry_pick.outputs.target_commit }}
-          NEW_COMMIT: ${{ steps.cherry_pick.outputs.new_commit }}
         run: |
           set -euo pipefail
 
           askpass="$(mktemp)"
-          pr_body="$(mktemp)"
-          trap 'rm -f "$askpass" "$pr_body"' EXIT
+          push_log="${RUNNER_TEMP}/push.log"
+          trap 'rm -f "$askpass"' EXIT
           chmod 700 "$askpass"
           cat >"$askpass" <<'EOF'
           #!/usr/bin/env bash
           case "$1" in
             *Username*) printf '%s\n' 'x-access-token' ;;
-            *Password*) printf '%s\n' "${GH_TOKEN}" ;;
+            *Password*) printf '%s\n' "${PUSH_TOKEN}" ;;
           esac
           EOF
 
+          rc=0
           GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" git push --atomic \
             "https://github.com/${GITHUB_REPOSITORY}.git" \
             "refs/heads/base-${TARGET_TAG}:refs/heads/base-${TARGET_TAG}" \
-            "refs/heads/qad-host-${TARGET_TAG}:refs/heads/qad-host-${TARGET_TAG}"
+            "refs/heads/qad-host-${TARGET_TAG}:refs/heads/qad-host-${TARGET_TAG}" \
+            >"$push_log" 2>&1 || rc=$?
+          cat "$push_log"
 
-          cat >"$pr_body" <<EOF
+          if [ "$rc" -ne 0 ]; then
+            {
+              echo "### Branch push failure"
+              echo ""
+              if grep -qi 'workflow' "$push_log"; then
+                echo "GitHub rejected pushing \`base-${TARGET_TAG}\` / \`qad-host-${TARGET_TAG}\` because upstream \`${TARGET_TAG}\` modifies \`.github/workflows/*\` and the active token lacks \`workflows\` write permission. Set the \`SYNC_PAT\` repository secret (see \`FORK.md\`)."
+              else
+                echo "Pushing \`base-${TARGET_TAG}\` and \`qad-host-${TARGET_TAG}\` failed with exit code ${rc}."
+              fi
+              echo ""
+              echo "#### Git output"
+              echo '```'
+              tail -n 80 "$push_log"
+              echo '```'
+            } > "${RUNNER_TEMP}/sync-failure.md"
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "status=ok" >> "$GITHUB_OUTPUT"
+
+      - name: Open PR and close resolved failure issue
+        if: >-
+          (steps.detect.outputs.sync_mode == 'full' && steps.push.outputs.status == 'ok')
+          || steps.detect.outputs.sync_mode == 'open_pr_only'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+          SYNC_MODE: ${{ steps.detect.outputs.sync_mode }}
+          TARGET_TAG: ${{ steps.detect.outputs.target_tag }}
+          SOURCE_BRANCH: ${{ steps.detect.outputs.source_branch }}
+          SOURCE_COMMIT: ${{ steps.cherry_pick.outputs.source_commit }}
+          TARGET_COMMIT: ${{ steps.cherry_pick.outputs.target_commit || steps.detect.outputs.base_sha }}
+          NEW_COMMIT: ${{ steps.cherry_pick.outputs.new_commit || steps.detect.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+
+          pr_body="$(mktemp)"
+          trap 'rm -f "$pr_body"' EXIT
+          if [ "$SYNC_MODE" = "open_pr_only" ]; then
+            cat >"$pr_body" <<EOF
+          Automated port of the borrowed-QAD patch onto upstream \`n0-computer/iroh\` \`${TARGET_TAG}\` (PR creation resumed after branches were already pushed).
+
+          - Base branch: \`base-${TARGET_TAG}\` (\`${TARGET_COMMIT}\`)
+          - Head branch: \`qad-host-${TARGET_TAG}\` (\`${NEW_COMMIT}\`)
+          - Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+          else
+            cat >"$pr_body" <<EOF
           Automated port of the borrowed-QAD patch onto upstream \`n0-computer/iroh\` \`${TARGET_TAG}\`.
 
           - Base branch: \`base-${TARGET_TAG}\` (\`${TARGET_COMMIT}\`)
@@ -317,6 +419,7 @@ jobs:
           - \`cargo test -p iroh --lib net_report\` — passed
           - \`cargo check -p iroh-relay -p iroh --target wasm32-unknown-unknown\` — passed
           EOF
+          fi
 
           pr_url="$(gh pr create \
             --repo "$GITHUB_REPOSITORY" \
@@ -326,25 +429,36 @@ jobs:
             --body-file "$pr_body")"
           echo "Opened PR: ${pr_url}"
 
-          issue_title="Failed to sync borrowed-QAD patch to ${TARGET_TAG}"
-          existing_issue="$(gh issue list \
-            --repo "$GITHUB_REPOSITORY" \
-            --state open \
-            --limit 100 \
-            --json number,title \
-            | jq -r --arg title "$issue_title" '.[] | select(.title == $title) | .number' \
-            | head -n1)"
-          if [ -n "$existing_issue" ]; then
-            gh issue close "$existing_issue" \
+          has_issues="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.has_issues')"
+          if [ "$has_issues" = "true" ]; then
+            issue_title="Failed to sync borrowed-QAD patch to ${TARGET_TAG}"
+            existing_issue="$(gh issue list \
               --repo "$GITHUB_REPOSITORY" \
-              --comment "Resolved automatically by ${pr_url} (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+              --state open \
+              --limit 100 \
+              --json number,title \
+              | jq -r --arg title "$issue_title" '.[] | select(.title == $title) | .number' \
+              | head -n1)"
+            if [ -n "$existing_issue" ]; then
+              gh issue close "$existing_issue" \
+                --repo "$GITHUB_REPOSITORY" \
+                --comment "Resolved automatically by ${pr_url} (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+            fi
+          else
+            echo "GitHub Issues are disabled on ${GITHUB_REPOSITORY}; skipping resolved-issue cleanup."
           fi
 
       - name: Report sync failure
-        if: steps.detect.outputs.needs_sync == 'true' && (steps.cherry_pick.outputs.status == 'failed' || steps.verify.outputs.status == 'failed')
+        if: >-
+          steps.detect.outputs.sync_mode == 'full'
+          && (
+            steps.cherry_pick.outputs.status == 'failed'
+            || steps.verify.outputs.status == 'failed'
+            || steps.push.outputs.status == 'failed'
+          )
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
           TARGET_TAG: ${{ steps.detect.outputs.target_tag }}
           SOURCE_BRANCH: ${{ steps.detect.outputs.source_branch }}
           SOURCE_TAG: ${{ steps.detect.outputs.source_tag }}
@@ -370,24 +484,31 @@ jobs:
             fi
           } > "$body_file"
 
-          existing_issue="$(gh issue list \
-            --repo "$GITHUB_REPOSITORY" \
-            --state open \
-            --limit 100 \
-            --json number,title \
-            | jq -r --arg title "$issue_title" '.[] | select(.title == $title) | .number' \
-            | head -n1)"
+          cat "$body_file" >> "$GITHUB_STEP_SUMMARY"
 
-          if [ -n "$existing_issue" ]; then
-            gh issue edit "$existing_issue" \
+          has_issues="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.has_issues')"
+          if [ "$has_issues" = "true" ]; then
+            existing_issue="$(gh issue list \
               --repo "$GITHUB_REPOSITORY" \
-              --body-file "$body_file"
-            echo "Updated existing issue #${existing_issue}."
+              --state open \
+              --limit 100 \
+              --json number,title \
+              | jq -r --arg title "$issue_title" '.[] | select(.title == $title) | .number' \
+              | head -n1)"
+
+            if [ -n "$existing_issue" ]; then
+              gh issue edit "$existing_issue" \
+                --repo "$GITHUB_REPOSITORY" \
+                --body-file "$body_file"
+              echo "Updated existing issue #${existing_issue}."
+            else
+              gh issue create \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "$issue_title" \
+                --body-file "$body_file"
+            fi
           else
-            gh issue create \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$issue_title" \
-              --body-file "$body_file"
+            echo "::warning::GitHub Issues are disabled on ${GITHUB_REPOSITORY}; enable Issues in repository settings to create sync failure issues automatically."
           fi
 
           exit 1
