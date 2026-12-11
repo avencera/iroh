@@ -1,0 +1,514 @@
+# Auto-rebase avencera/iroh's single atomic borrowed-QAD patch onto new upstream
+# n0-computer/iroh v1.* releases.
+
+name: Sync QAD Host Patch
+
+on:
+  schedule:
+    # 06:00 UTC every day
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional upstream v1.X.Y tag to sync (defaults to latest stable v1.* tag)"
+        required: false
+        type: string
+
+concurrency:
+  group: sync-qad-host
+  cancel-in-progress: false
+
+# Default to read-only; the sync job grants only the write scopes it needs.
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Rebase borrowed-QAD patch onto upstream tag
+    if: github.repository == 'avencera/iroh'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      UPSTREAM_URL: https://github.com/n0-computer/iroh.git
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Detect target upstream tag and sync state
+        id: detect
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          upstream_tags="$(
+            git ls-remote --tags --refs "$UPSTREAM_URL" 'refs/tags/v1.*' \
+              | awk '{print $2}' \
+              | sed 's|^refs/tags/||' \
+              | { grep -E '^v1\.[0-9]+\.[0-9]+$' || true; } \
+              | sed 's|^v||' \
+              | sort -t. -k1,1rn -k2,2rn -k3,3rn \
+              | sed 's|^|v|'
+          )"
+          if [ -z "$upstream_tags" ]; then
+            echo "::error::No stable v1.X.Y tags found in ${UPSTREAM_URL}"
+            exit 1
+          fi
+
+          origin_base_refs="$(
+            git ls-remote --heads origin 'refs/heads/base-v1.*' \
+              | awk '{sub(/^refs\/heads\//, "", $2); print $2 " " $1}'
+          )"
+          origin_qad_refs="$(
+            git ls-remote --heads origin 'refs/heads/qad-host-v1.*' \
+              | awk '{sub(/^refs\/heads\//, "", $2); print $2 " " $1}'
+          )"
+
+          origin_base_branches="$(printf '%s\n' "$origin_base_refs" | awk '{print $1}' | { grep -E '^base-v1\.[0-9]+\.[0-9]+$' || true; })"
+          origin_qad_branches="$(printf '%s\n' "$origin_qad_refs" | awk '{print $1}' | { grep -E '^qad-host-v1\.[0-9]+\.[0-9]+$' || true; })"
+
+          latest_source_tag="$(
+            printf '%s\n' "$origin_qad_branches" \
+              | { grep -E '^qad-host-v1\.[0-9]+\.[0-9]+$' || true; } \
+              | sed 's|^qad-host-v||' \
+              | sort -t. -k1,1rn -k2,2rn -k3,3rn \
+              | head -n1 \
+              | sed '/^$/d; s|^|v|'
+          )"
+
+          if [ -n "$INPUT_TAG" ]; then
+            if [[ ! "$INPUT_TAG" =~ ^v1\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Invalid tag input '${INPUT_TAG}'; expected stable v1.X.Y tag"
+              exit 1
+            fi
+            if ! printf '%s\n' "$upstream_tags" | grep -Fxq "$INPUT_TAG"; then
+              echo "::error::Upstream tag '${INPUT_TAG}' not found in ${UPSTREAM_URL}"
+              exit 1
+            fi
+            target_tag="$INPUT_TAG"
+          else
+            target_tag="$(printf '%s\n' "$upstream_tags" | head -n1)"
+          fi
+
+          has_base=false
+          has_qad=false
+          if printf '%s\n' "$origin_base_branches" | grep -Fxq "base-${target_tag}"; then
+            has_base=true
+          fi
+          if printf '%s\n' "$origin_qad_branches" | grep -Fxq "qad-host-${target_tag}"; then
+            has_qad=true
+          fi
+
+          if [ "$has_base" = "true" ] && [ "$has_qad" = "true" ]; then
+            existing_pr="$(
+              gh pr list \
+                --repo "$GITHUB_REPOSITORY" \
+                --base "base-${target_tag}" \
+                --head "qad-host-${target_tag}" \
+                --state all \
+                --limit 1 \
+                --json number,state,url \
+                --jq '.[0] | if . then "\(.number) (\(.state)): \(.url)" else "" end'
+            )"
+            if [ -n "$existing_pr" ]; then
+              echo "Tag ${target_tag} already has PR #${existing_pr}; nothing to do."
+              {
+                echo "sync_mode=none"
+                echo "target_tag=${target_tag}"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            ahead_by="$(
+              gh api "repos/${GITHUB_REPOSITORY}/compare/base-${target_tag}...qad-host-${target_tag}" \
+                --jq '.ahead_by'
+            )"
+            if [ "$ahead_by" -eq 0 ]; then
+              echo "Tag ${target_tag} branches already exist and base-${target_tag} contains qad-host-${target_tag}; nothing to do."
+              {
+                echo "sync_mode=none"
+                echo "target_tag=${target_tag}"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            base_sha="$(printf '%s\n' "$origin_base_refs" | awk -v b="base-${target_tag}" '$1 == b {print $2; exit}')"
+            head_sha="$(printf '%s\n' "$origin_qad_refs" | awk -v b="qad-host-${target_tag}" '$1 == b {print $2; exit}')"
+            echo "Branches base-${target_tag} and qad-host-${target_tag} already exist without a PR; resuming PR creation."
+            {
+              echo "sync_mode=open_pr_only"
+              echo "target_tag=${target_tag}"
+              echo "base_sha=${base_sha}"
+              echo "head_sha=${head_sha}"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$has_base" != "$has_qad" ]; then
+            echo "::error::Inconsistent remote state for ${target_tag}: base-${target_tag} exists=${has_base}, qad-host-${target_tag} exists=${has_qad}. Resolve manually."
+            exit 1
+          fi
+
+          if [ -z "$latest_source_tag" ]; then
+            echo "::error::No existing origin/qad-host-v1.X.Y branch found to cherry-pick from"
+            exit 1
+          fi
+
+          source_branch="qad-host-${latest_source_tag}"
+          echo "Target upstream tag: ${target_tag}"
+          echo "Source patch branch: ${source_branch} (base ${latest_source_tag})"
+
+          {
+            echo "sync_mode=full"
+            echo "target_tag=${target_tag}"
+            echo "source_branch=${source_branch}"
+            echo "source_tag=${latest_source_tag}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cherry-pick borrowed-QAD patch onto target tag
+        id: cherry_pick
+        if: steps.detect.outputs.sync_mode == 'full'
+        shell: bash
+        env:
+          TARGET_TAG: ${{ steps.detect.outputs.target_tag }}
+          SOURCE_BRANCH: ${{ steps.detect.outputs.source_branch }}
+          SOURCE_TAG: ${{ steps.detect.outputs.source_tag }}
+        run: |
+          set -euo pipefail
+
+          git fetch --no-tags --depth=1 "$UPSTREAM_URL" "refs/tags/${TARGET_TAG}:refs/tags/upstream-${TARGET_TAG}"
+          target_commit="$(git rev-parse "refs/tags/upstream-${TARGET_TAG}^{commit}")"
+
+          git fetch --no-tags --depth=1 "$UPSTREAM_URL" "refs/tags/${SOURCE_TAG}:refs/tags/upstream-${SOURCE_TAG}"
+          source_base="$(git rev-parse "refs/tags/upstream-${SOURCE_TAG}^{commit}")"
+
+          git fetch --no-tags --depth=2 origin "refs/heads/${SOURCE_BRANCH}:refs/remotes/origin/${SOURCE_BRANCH}"
+          source_tip="$(git rev-parse "refs/remotes/origin/${SOURCE_BRANCH}^{commit}")"
+
+          parents="$(git show --no-patch --format='%P' "$source_tip")"
+          read -r -a parent_list <<< "$parents"
+          if [ "${#parent_list[@]}" -ne 1 ] || [ "${parent_list[0]}" != "$source_base" ]; then
+            {
+              echo "### Source branch invariant failure"
+              echo ""
+              echo "Expected \`${SOURCE_BRANCH}\` (\`${source_tip}\`) to be a single non-merge commit directly on top of \`${SOURCE_TAG}\` (\`${source_base}\`), but found parent(s): \`${parents:-none}\`."
+            } > "${RUNNER_TEMP}/sync-failure.md"
+            {
+              echo "status=failed"
+              echo "stage=source-check"
+              echo "source_commit=${source_tip}"
+              echo "target_commit=${target_commit}"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git checkout -B "base-${TARGET_TAG}" "$target_commit"
+          git checkout -B "qad-host-${TARGET_TAG}" "$target_commit"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          cp_log="${RUNNER_TEMP}/cherry-pick.log"
+          if git cherry-pick "$source_tip" >"$cp_log" 2>&1; then
+            cat "$cp_log"
+            new_commit="$(git rev-parse HEAD)"
+            {
+              echo "status=ok"
+              echo "source_commit=${source_tip}"
+              echo "target_commit=${target_commit}"
+              echo "new_commit=${new_commit}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            cat "$cp_log"
+            conflicts="$(git diff --name-only --diff-filter=U || true)"
+            if grep -qi 'now empty' "$cp_log"; then
+              failure_reason="Cherry-pick produced an empty commit; upstream \`${TARGET_TAG}\` may already include the borrowed-QAD change."
+            else
+              failure_reason="Cherry-pick of \`${source_tip}\` (from \`${SOURCE_BRANCH}\`) onto \`${TARGET_TAG}\` (\`${target_commit}\`) failed."
+            fi
+            {
+              echo "### Cherry-pick failure"
+              echo ""
+              echo "${failure_reason}"
+              if [ -n "$conflicts" ]; then
+                echo ""
+                echo "#### Conflicting files"
+                while IFS= read -r file; do
+                  printf -- "- \`%s\`\n" "$file"
+                done <<< "$conflicts"
+              fi
+              echo ""
+              echo "#### Git output"
+              echo '```'
+              tail -n 80 "$cp_log"
+              echo '```'
+            } > "${RUNNER_TEMP}/sync-failure.md"
+            git cherry-pick --abort || true
+            {
+              echo "status=failed"
+              echo "stage=cherry-pick"
+              echo "source_commit=${source_tip}"
+              echo "target_commit=${target_commit}"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.detect.outputs.sync_mode == 'full' && steps.cherry_pick.outputs.status == 'ok'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Verify rebased branch
+        id: verify
+        if: steps.detect.outputs.sync_mode == 'full' && steps.cherry_pick.outputs.status == 'ok'
+        shell: bash
+        env:
+          TARGET_TAG: ${{ steps.detect.outputs.target_tag }}
+          SOURCE_COMMIT: ${{ steps.cherry_pick.outputs.source_commit }}
+          NEW_COMMIT: ${{ steps.cherry_pick.outputs.new_commit }}
+        run: |
+          set -euo pipefail
+
+          run_check() {
+            local label="$1"
+            shift
+            local log_file="${RUNNER_TEMP}/verify.log"
+            local rc=0
+            echo "::group::${label}"
+            "$@" >"$log_file" 2>&1 || rc=$?
+            cat "$log_file"
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then
+              {
+                echo "### Verification failure: \`${label}\`"
+                echo ""
+                echo "Cherry-pick of \`${SOURCE_COMMIT}\` onto \`${TARGET_TAG}\` succeeded (\`${NEW_COMMIT}\`), but \`${label}\` failed with exit code ${rc}."
+                echo ""
+                echo "#### Command"
+                echo '```sh'
+                printf '%q ' "$@"
+                echo ""
+                echo '```'
+                echo ""
+                echo "#### Output (tail)"
+                echo '```'
+                tail -n 120 "$log_file"
+                echo '```'
+              } > "${RUNNER_TEMP}/sync-failure.md"
+              {
+                echo "status=failed"
+                echo "stage=${label}"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          }
+
+          run_check "cargo fmt" cargo fmt --check -p iroh-relay -p iroh
+          run_check "cargo clippy" cargo clippy -p iroh-relay -p iroh --all-targets -- -D warnings
+          run_check "relay_map tests" cargo test -p iroh-relay --lib relay_map
+          run_check "net_report tests" cargo test -p iroh --lib net_report
+          run_check "wasm32 check" cargo check -p iroh-relay -p iroh --target wasm32-unknown-unknown
+
+          echo "status=ok" >> "$GITHUB_OUTPUT"
+
+      - name: Push branches
+        id: push
+        if: steps.detect.outputs.sync_mode == 'full' && steps.cherry_pick.outputs.status == 'ok' && steps.verify.outputs.status == 'ok'
+        shell: bash
+        env:
+          # Upstream releases frequently touch .github/workflows/*, which GITHUB_TOKEN
+          # cannot push without the `workflows` permission. Configure a `SYNC_PAT`
+          # repository secret with contents, pull-requests, issues, and workflows write.
+          PUSH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+          TARGET_TAG: ${{ steps.detect.outputs.target_tag }}
+        run: |
+          set -euo pipefail
+
+          askpass="$(mktemp)"
+          push_log="${RUNNER_TEMP}/push.log"
+          trap 'rm -f "$askpass"' EXIT
+          chmod 700 "$askpass"
+          cat >"$askpass" <<'EOF'
+          #!/usr/bin/env bash
+          case "$1" in
+            *Username*) printf '%s\n' 'x-access-token' ;;
+            *Password*) printf '%s\n' "${PUSH_TOKEN}" ;;
+          esac
+          EOF
+
+          rc=0
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" git push --atomic \
+            "https://github.com/${GITHUB_REPOSITORY}.git" \
+            "refs/heads/base-${TARGET_TAG}:refs/heads/base-${TARGET_TAG}" \
+            "refs/heads/qad-host-${TARGET_TAG}:refs/heads/qad-host-${TARGET_TAG}" \
+            >"$push_log" 2>&1 || rc=$?
+          cat "$push_log"
+
+          if [ "$rc" -ne 0 ]; then
+            {
+              echo "### Branch push failure"
+              echo ""
+              if grep -qi 'workflow' "$push_log"; then
+                echo "GitHub rejected pushing \`base-${TARGET_TAG}\` / \`qad-host-${TARGET_TAG}\` because upstream \`${TARGET_TAG}\` modifies \`.github/workflows/*\` and the active token lacks \`workflows\` write permission. Set the \`SYNC_PAT\` repository secret (see \`FORK.md\`)."
+              else
+                echo "Pushing \`base-${TARGET_TAG}\` and \`qad-host-${TARGET_TAG}\` failed with exit code ${rc}."
+              fi
+              echo ""
+              echo "#### Git output"
+              echo '```'
+              tail -n 80 "$push_log"
+              echo '```'
+            } > "${RUNNER_TEMP}/sync-failure.md"
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "status=ok" >> "$GITHUB_OUTPUT"
+
+      - name: Open PR and close resolved failure issue
+        if: >-
+          (steps.detect.outputs.sync_mode == 'full' && steps.push.outputs.status == 'ok')
+          || steps.detect.outputs.sync_mode == 'open_pr_only'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+          SYNC_MODE: ${{ steps.detect.outputs.sync_mode }}
+          TARGET_TAG: ${{ steps.detect.outputs.target_tag }}
+          SOURCE_BRANCH: ${{ steps.detect.outputs.source_branch }}
+          SOURCE_COMMIT: ${{ steps.cherry_pick.outputs.source_commit }}
+          TARGET_COMMIT: ${{ steps.cherry_pick.outputs.target_commit || steps.detect.outputs.base_sha }}
+          NEW_COMMIT: ${{ steps.cherry_pick.outputs.new_commit || steps.detect.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+
+          pr_body="$(mktemp)"
+          trap 'rm -f "$pr_body"' EXIT
+          if [ "$SYNC_MODE" = "open_pr_only" ]; then
+            cat >"$pr_body" <<EOF
+          Automated port of the borrowed-QAD patch onto upstream \`n0-computer/iroh\` \`${TARGET_TAG}\` (PR creation resumed after branches were already pushed).
+
+          - Base branch: \`base-${TARGET_TAG}\` (\`${TARGET_COMMIT}\`)
+          - Head branch: \`qad-host-${TARGET_TAG}\` (\`${NEW_COMMIT}\`)
+          - Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+          else
+            cat >"$pr_body" <<EOF
+          Automated port of the borrowed-QAD patch onto upstream \`n0-computer/iroh\` \`${TARGET_TAG}\`.
+
+          - Base branch: \`base-${TARGET_TAG}\` (\`${TARGET_COMMIT}\`)
+          - Source patch: \`${SOURCE_COMMIT}\` from \`${SOURCE_BRANCH}\`
+          - Rebased commit: \`${NEW_COMMIT}\`
+          - Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ### Verification
+          - \`cargo fmt --check -p iroh-relay -p iroh\` — passed
+          - \`cargo clippy -p iroh-relay -p iroh --all-targets -- -D warnings\` — passed
+          - \`cargo test -p iroh-relay --lib relay_map\` — passed
+          - \`cargo test -p iroh --lib net_report\` — passed
+          - \`cargo check -p iroh-relay -p iroh --target wasm32-unknown-unknown\` — passed
+          EOF
+          fi
+
+          pr_url="$(gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base "base-${TARGET_TAG}" \
+            --head "qad-host-${TARGET_TAG}" \
+            --title "feat(iroh, iroh-relay): port borrowed QAD host to ${TARGET_TAG}" \
+            --body-file "$pr_body")"
+          echo "Opened PR: ${pr_url}"
+
+          has_issues="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.has_issues')"
+          if [ "$has_issues" = "true" ]; then
+            issue_title="Failed to sync borrowed-QAD patch to ${TARGET_TAG}"
+            existing_issue="$(gh issue list \
+              --repo "$GITHUB_REPOSITORY" \
+              --state open \
+              --limit 100 \
+              --json number,title \
+              | jq -r --arg title "$issue_title" '.[] | select(.title == $title) | .number' \
+              | head -n1)"
+            if [ -n "$existing_issue" ]; then
+              gh issue close "$existing_issue" \
+                --repo "$GITHUB_REPOSITORY" \
+                --comment "Resolved automatically by ${pr_url} (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+            fi
+          else
+            echo "GitHub Issues are disabled on ${GITHUB_REPOSITORY}; skipping resolved-issue cleanup."
+          fi
+
+      - name: Report sync failure
+        if: >-
+          steps.detect.outputs.sync_mode == 'full'
+          && (
+            steps.cherry_pick.outputs.status == 'failed'
+            || steps.verify.outputs.status == 'failed'
+            || steps.push.outputs.status == 'failed'
+          )
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+          TARGET_TAG: ${{ steps.detect.outputs.target_tag }}
+          SOURCE_BRANCH: ${{ steps.detect.outputs.source_branch }}
+          SOURCE_TAG: ${{ steps.detect.outputs.source_tag }}
+          SOURCE_COMMIT: ${{ steps.cherry_pick.outputs.source_commit }}
+          TARGET_COMMIT: ${{ steps.cherry_pick.outputs.target_commit }}
+        run: |
+          set -euo pipefail
+
+          issue_title="Failed to sync borrowed-QAD patch to ${TARGET_TAG}"
+          body_file="$(mktemp)"
+          trap 'rm -f "$body_file"' EXIT
+          {
+            echo "Automated sync of the borrowed-QAD patch onto upstream \`n0-computer/iroh\` \`${TARGET_TAG}\` failed."
+            echo ""
+            echo "- Target tag: \`${TARGET_TAG}\` (\`${TARGET_COMMIT:-unknown}\`)"
+            echo "- Source branch: \`${SOURCE_BRANCH}\` (base \`${SOURCE_TAG}\`, tip \`${SOURCE_COMMIT:-unknown}\`)"
+            echo "- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo ""
+            if [ -f "${RUNNER_TEMP}/sync-failure.md" ]; then
+              cat "${RUNNER_TEMP}/sync-failure.md"
+            else
+              echo "No additional failure output captured; check the workflow run logs."
+            fi
+          } > "$body_file"
+
+          cat "$body_file" >> "$GITHUB_STEP_SUMMARY"
+
+          has_issues="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.has_issues')"
+          if [ "$has_issues" = "true" ]; then
+            existing_issue="$(gh issue list \
+              --repo "$GITHUB_REPOSITORY" \
+              --state open \
+              --limit 100 \
+              --json number,title \
+              | jq -r --arg title "$issue_title" '.[] | select(.title == $title) | .number' \
+              | head -n1)"
+
+            if [ -n "$existing_issue" ]; then
+              gh issue edit "$existing_issue" \
+                --repo "$GITHUB_REPOSITORY" \
+                --body-file "$body_file"
+              echo "Updated existing issue #${existing_issue}."
+            else
+              gh issue create \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "$issue_title" \
+                --body-file "$body_file"
+            fi
+          else
+            echo "::warning::GitHub Issues are disabled on ${GITHUB_REPOSITORY}; enable Issues in repository settings to create sync failure issues automatically."
+          fi
+
+          exit 1
